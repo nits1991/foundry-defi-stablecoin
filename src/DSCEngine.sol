@@ -1,6 +1,6 @@
 /* Layout of Contract and Functions
     Layout of Contract:
-         1. pragme solidity version
+         1. pragma solidity version
          2. imports
          3. custom errors
          4. interfaces, libraries,
@@ -30,6 +30,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/shared/interfaces/AggregatorV3Interface.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {OracleLib} from "./libraries/OracleLib.sol";
 
 /**
  * @title DSCEngine
@@ -63,6 +64,15 @@ contract DSCEngine is ReentrancyGuard {
     error DSCEngine__UnsupportedDecimals();
     error DSCEngine__HealthFactorBelowThreshold(uint256 healthFactor);
     error DSCEngine__MintFailed();
+    error DSCEngine__InsufficientCollateralBalance();
+    error DSCEngine__InsufficientDscBalance();
+    error DSCEngine__HealthFactorOk();
+    error DSCEngine__HealthFactorNotImproved(uint256 endingHealthFactor, uint256 startingUserHealthFactor);
+    error DSCEngine__ZeroAddressNotAllowed();
+    error DSCEngine__EmptyAddressList();
+    error DSCEngine__DuplicateCollateralToken();
+
+    using OracleLib for AggregatorV3Interface;
 
     /*//////////////////////////////////////////////////////////////
                            STATE VARIABLES
@@ -78,8 +88,13 @@ contract DSCEngine is ReentrancyGuard {
     // position must be at least 200% collateralized (see _healthFactor).
     uint256 private constant LIQUIDATION_THRESHOLD = 50;
     uint256 private constant LIQUIDATION_PRECISION = 100;
+    // Liquidators receive 10% more collateral value than the debt they cover, as their incentive.
+    uint256 private constant LIQUIDATION_BONUS = 10; // this means  10% bonus
+    uint256 private constant LIQUIDATION_BONUS_PRECISION = 100;
     uint256 private constant PRECISION = 1e18;
-    uint256 private constant MIN_HEALTH_FACTOR = 1e18;
+    uint256 private constant MIN_HEALTH_FACTOR = PRECISION;
+    // Note: the oracle staleness timeout lives in OracleLib (src/libraries/OracleLib.sol).
+
     mapping(address token => address priceFeed) private s_collateralTokenToPriceFeedAddress;
     // Decimals of each collateral token (e.g. WETH = 18, WBTC = 8), read once in the constructor.
     mapping(address token => uint256 collateralDecimals) private s_tokenDecimals;
@@ -95,6 +110,16 @@ contract DSCEngine is ReentrancyGuard {
                                 EVENTS
     //////////////////////////////////////////////////////////////*/
     event CollateralDeposited(address indexed user, address indexed token, uint256 indexed amount);
+    event CollateralRedeemed(
+        address indexed redeemedFrom, address indexed redeemedTo, address indexed token, uint256 amount
+    );
+    event CollateralLiquidated(
+        address indexed liquidator,
+        address indexed user,
+        address indexed collateral,
+        uint256 debtCovered,
+        uint256 collateralSeized
+    );
 
     /*//////////////////////////////////////////////////////////////
                               MODIFIERS
@@ -115,6 +140,9 @@ contract DSCEngine is ReentrancyGuard {
     constructor(address[] memory tokenAddresses, address[] memory priceFeedAddresses, address dscTokenAddress) {
         // Each collateral token must be paired with exactly one USD price feed.
         if (tokenAddresses.length != priceFeedAddresses.length) revert DSCEngine__TokenAndPriceFeedLengthMismatch();
+        if (tokenAddresses.length == 0) revert DSCEngine__EmptyAddressList();
+        if (priceFeedAddresses.length == 0) revert DSCEngine__EmptyAddressList();
+        if (dscTokenAddress == address(0)) revert DSCEngine__ZeroAddressNotAllowed();
         // Set up every allowed collateral token, its price feed, and both of their decimals.
         // The decimals are queried ONCE here (they are effectively immutable for a token/feed)
         // and stored, so later USD conversions never need to call decimals() again — this also
@@ -122,7 +150,7 @@ contract DSCEngine is ReentrancyGuard {
         for (uint256 i = 0; i < tokenAddresses.length; i++) {
             address token = tokenAddresses[i];
             address priceFeedAddress = priceFeedAddresses[i];
-
+            if (token == address(0) || priceFeedAddress == address(0)) revert DSCEngine__ZeroAddressNotAllowed();
             // Note: `decimals()` is NOT part of the core IERC20 interface — it lives in
             // IERC20Metadata, hence the different cast used for this one call.
             uint256 tokenDecimals = IERC20Metadata(token).decimals();
@@ -133,12 +161,12 @@ contract DSCEngine is ReentrancyGuard {
             if (tokenDecimals > MAX_SUPPORTED_DECIMALS || feedDecimals > MAX_SUPPORTED_DECIMALS) {
                 revert DSCEngine__UnsupportedDecimals();
             }
+            if (s_collateralTokenToPriceFeedAddress[token] != address(0)) revert DSCEngine__DuplicateCollateralToken();
 
             s_collateralTokenToPriceFeedAddress[token] = priceFeedAddress;
             s_tokenDecimals[token] = tokenDecimals;
             s_priceFeedDecimals[token] = feedDecimals;
             s_collateralTokens.push(token);
-            // ⚠️ Note: your test mocks must implement decimals() (OpenZeppelin's ERC20Mock does; Chainlink's MockV3Aggregator takes decimals in its constructor).
         }
 
         // set up the DSC token
@@ -162,7 +190,10 @@ contract DSCEngine is ReentrancyGuard {
         address tokenCollateralAddress,
         uint256 amountCollateral,
         uint256 amountDscToMint
-    ) external {}
+    ) external {
+        depositCollateral(tokenCollateralAddress, amountCollateral);
+        mintDsc(amountDscToMint);
+    }
 
     /**
      * @notice Submits (burns) DSC and redeems collateral back in one transaction.
@@ -174,20 +205,109 @@ contract DSCEngine is ReentrancyGuard {
      * @param amountDscToBurn The amount of DSC to burn (repay).
      */
     function redeemCollateralForDsc(address tokenCollateralAddress, uint256 amountCollateral, uint256 amountDscToBurn)
-        external {}
+        external
+    {
+        burnDsc(amountDscToBurn);
+        redeemCollateral(tokenCollateralAddress, amountCollateral);
+        //_revertIfHealthFactorIsBelowThreshold(msg.sender); // redeemCollateral already does this.
+    }
 
     /**
-     * @notice Liquidates an unhealthy user position.
-     * @dev Can only be called when the user's health factor is < 1 (e.g. collateral
-     * value below the 150% threshold relative to minted DSC). Burns `debtToCover`
-     * DSC from the liquidator, seizes the equivalent value of collateral from the
-     * user (plus a liquidation bonus), and gives it to the liquidator, so the
-     * system returns to being over-collateralized.
-     * @param collateral The address of the collateral token to seize (e.g. WETH or WBTC).
-     * @param user The address of the user to be liquidated.
-     * @param debtToCover The amount of DSC debt to cover (burn) on behalf of `user`.
+     * @notice Liquidates an unhealthy user position (partial liquidations allowed).
+     * @dev Flow (CEI — checks, effects, interactions):
+     *      1. CHECK: revert if the user's health factor is healthy (>= 1e18, i.e. >= 200%
+     *         collateralized), if `debtToCover` exceeds the user's minted DSC, if the
+     *         collateral that would be seized exceeds the user's balance of `collateral`, or
+     *         (checked at the end) if the liquidation does not strictly improve the health factor.
+     *      2. PRICE: convert `debtToCover` (USD, 18 decimals) into the equivalent collateral
+     *         token amount via `getTokenAmountFromUsd`, then add the 10% liquidation bonus:
+     *         seized = tokenAmount * (100 + 10) / 100. The bonus is the liquidator's profit.
+     *      3. EFFECTS: reduce the user's recorded DSC debt by `debtToCover` and their
+     *         collateral balance by the seized amount.
+     *      4. INTERACTIONS: pull `debtToCover` DSC from the liquidator (who must hold DSC and
+     *         have approved this contract) into the engine, burn it (DSC.burn burns the
+     *         *engine's* balance, since the engine is DSC's owner — hence transfer-first),
+     *         then transfer the seized collateral to the liquidator.
+     *         `burnDsc` cannot be reused here — it burns the *caller's* DSC and reduces the
+     *         *caller's* debt, but liquidation burns the *liquidator's* DSC against the *user's* debt
+     *         (handled by the shared `_burnDsc` helper, as is the collateral seizure by `_redeemCollateral`).
+     *         Finally, the user's ending health factor must STRICTLY improve over the starting one,
+     *         otherwise the whole call reverts with `DSCEngine__HealthFactorNotImproved` (rolling back
+     *         the burn and seizure). Note the ending health factor does NOT need to reach 1.0: a partial
+     *         liquidation may legitimately leave the position still unhealthy, ready for further rounds.
+     *         Maths of the improvement condition: covering `x` debt seizes `1.1 * x` of collateral
+     *         value (10% bonus), so for a partial liquidation the health factor improves only when
+     *         total collateral value / total debt > 110% (equivalently, starting HF > 0.55).
+     *         At exactly 110% it is unchanged, and below 110% it worsens — both revert. Positions at
+     *         or below 110% collateralized therefore cannot be partially liquidated (a known trade-off
+     *         of paying a bonus); covering the ENTIRE debt is exempt in effect, since ending HF is
+     *         `type(uint256).max` once debt reaches zero — provided the seized amount fits the
+     *         user's deposited balance of the chosen collateral token.
+     *
+     *      Step-by-step example (ETH price $2,000, bad user: $140 of ETH deposited, $100 DSC minted):
+     *        - User health factor = (140 * 50/100) / 100 = 0.7 < 1 → liquidatable.
+     *        - Liquidator calls liquidate(WETH, user, 100 DSC) — covering the full debt:
+     *          tokenAmountFromDebtCovered = $100 worth of ETH = 0.05 ETH.
+     *          tokenAmountWithBonus      = 0.05 ETH * 110/100 = 0.055 ETH ($110 worth).
+     *        - EFFECTS: user debt $100 → $0; user collateral record $140 → $30 (0.015 ETH left).
+     *        - INTERACTIONS: liquidator's 100 DSC is pulled in and burned; 0.055 ETH is sent
+     *          to the liquidator. Liquidator spent $100 of DSC and received $110 of ETH:
+     *          the $10 difference is the liquidation bonus. User ends with $30 collateral, $0 debt.
+     *      Partial example: covering only $50 of the same debt seizes $55 of ETH (0.0275 ETH),
+     *      leaving the user with $85 collateral against $50 debt (HF = 0.85, still liquidatable).
+     *      Example at exactly 110% collateralized ($110 collateral, $100 debt, HF = 0.55):
+     *        covering $50 of debt seizes $55 of collateral, leaving $55 against $50 of debt.
+     *        The ending health factor is again 0.55 — unchanged, so the call reverts.
+     *      Example below 110% collateralized ($105 collateral, $100 debt, HF = 0.525):
+     *        covering $50 of debt seizes $55 of collateral, leaving $50 against $50 of debt.
+     *        The ending health factor falls to 0.50 — worsened, so the call reverts as well.
+     *
+     * @param collateral The collateral token to seize (e.g. WETH or WBTC).
+     * @param user The address of the unhealthy user being liquidated (health factor < 1e18).
+     * @param debtToCover The amount of the user's DSC debt to cover (burn) — must be > 0 and
+     *        no more than the user's total minted DSC. In a deeply underwater position the
+     *        liquidator picks a smaller `debtToCover` so the seized amount (with bonus) fits
+     *        within the user's deposited balance of `collateral`.
      */
-    function liquidate(address collateral, address user, uint256 debtToCover) external {}
+    function liquidate(address collateral, address user, uint256 debtToCover)
+        external
+        nonReentrant
+        moreThanZero(debtToCover)
+        isAllowedCollateralToken(collateral)
+    {
+        // CHECK 1: only underwater positions (health factor < 1.0) can be liquidated.
+        uint256 startingUserHealthFactor = _healthFactor(user);
+        if (startingUserHealthFactor >= MIN_HEALTH_FACTOR) {
+            revert DSCEngine__HealthFactorOk();
+        }
+
+        // PRICE: how much collateral is the covered debt worth, plus the 10% bonus?
+        // E.g. covering $100 of debt at $2,000/ETH = 0.05 ETH, seized with bonus = 0.055 ETH.
+        uint256 tokenAmountFromDebtCovered = getTokenAmountFromUsd(collateral, debtToCover);
+        uint256 tokenAmountWithBonus = Math.mulDiv(
+            tokenAmountFromDebtCovered, LIQUIDATION_BONUS_PRECISION + LIQUIDATION_BONUS, LIQUIDATION_BONUS_PRECISION
+        );
+
+        // EFFECT + INTERACTION 1: burn the liquidator's DSC against the user's debt.
+        // _burnDsc first checks the user actually owes that much (reverting with
+        // DSCEngine__InsufficientDscBalance if not) and deducts their recorded debt, then
+        // pulls the DSC from the liquidator (msg.sender — who must hold DSC and have approved
+        // this contract) and burns it. Payment is collected before collateral is handed over.
+        _burnDsc(debtToCover, user, msg.sender);
+
+        // INTERACTION 2: seize the collateral from the user and pay it to the liquidator
+        // (debt value + 10% bonus), reusing the shared redemption logic.
+        _redeemCollateral(collateral, tokenAmountWithBonus, user, msg.sender);
+
+        // CHECK (end): the liquidation must strictly improve the user's health factor.
+        // It may still be < 1 afterwards — a partial liquidation can legitimately leave
+        // the position unhealthy, ready for further liquidations.
+        uint256 endingHealthFactor = _healthFactor(user);
+        if (endingHealthFactor <= startingUserHealthFactor) {
+            revert DSCEngine__HealthFactorNotImproved(endingHealthFactor, startingUserHealthFactor);
+        }
+        emit CollateralLiquidated(msg.sender, user, collateral, debtToCover, tokenAmountWithBonus);
+    }
 
     ///////////////////////////////////////////////////
     // Public Functions
@@ -215,9 +335,9 @@ contract DSCEngine is ReentrancyGuard {
     {
         // Increase the caller's deposited collateral balance for that particular token
         s_userCollateralByToken[msg.sender][tokenCollateralAddress] += amountCollateral;
-        emit CollateralDeposited(msg.sender, tokenCollateralAddress, amountCollateral);
         bool success = IERC20(tokenCollateralAddress).transferFrom(msg.sender, address(this), amountCollateral);
         if (!success) revert DSCEngine__TransferFailed();
+        emit CollateralDeposited(msg.sender, tokenCollateralAddress, amountCollateral);
     }
 
     /**
@@ -228,7 +348,15 @@ contract DSCEngine is ReentrancyGuard {
      * @param tokenCollateralAddress The address of the collateral token (e.g. WETH or WBTC).
      * @param amountCollateral The amount of collateral to withdraw.
      */
-    function redeemCollateral(address tokenCollateralAddress, uint256 amountCollateral) public {}
+    function redeemCollateral(address tokenCollateralAddress, uint256 amountCollateral)
+        public
+        nonReentrant
+        moreThanZero(amountCollateral)
+    {
+        _redeemCollateral(tokenCollateralAddress, amountCollateral, msg.sender, msg.sender);
+        _revertIfHealthFactorIsBelowThreshold(msg.sender);
+        emit CollateralRedeemed(msg.sender, msg.sender, tokenCollateralAddress, amountCollateral);
+    }
 
     /**
      * @notice Mints DSC only, against collateral the caller has already deposited.
@@ -236,13 +364,11 @@ contract DSCEngine is ReentrancyGuard {
      * we will keep track of how much DSC has anyone minted so far.
      * @dev Reverts if the minted amount would make the caller's health factor < 1,
      * i.e. their collateral value must stay at or above the required threshold
-     * (for example 150% of the DSC minted).
+     * (for example 200% of the DSC minted).
      * @param amountDscToMint The amount of DSC stablecoin to mint to the caller.
      */
     function mintDsc(uint256 amountDscToMint) public nonReentrant moreThanZero(amountDscToMint) {
         s_userDscMinted[msg.sender] += amountDscToMint;
-        // if they minted too much($150DSC for 100$ETH)
-        // 1. Get the values based on price feeds
         _revertIfHealthFactorIsBelowThreshold(msg.sender);
         bool success = i_dscToken.mint(msg.sender, amountDscToMint);
         if (!success) revert DSCEngine__MintFailed();
@@ -256,7 +382,11 @@ contract DSCEngine is ReentrancyGuard {
      * contract to spend the DSC.
      * @param amountDscToBurn The amount of DSC to burn from the caller.
      */
-    function burnDsc(uint256 amountDscToBurn) public {}
+    function burnDsc(uint256 amountDscToBurn) public nonReentrant moreThanZero(amountDscToBurn) {
+        _burnDsc(amountDscToBurn, msg.sender, msg.sender);
+        // No health-factor check here: burning DSC only reduces debt, so it cannot make
+        // the caller's position less healthy (unlike minting or redeeming).
+    }
 
     /**
      * @notice Converts an amount of a collateral token into its current USD value.
@@ -357,12 +487,12 @@ contract DSCEngine is ReentrancyGuard {
         // the compiler the ABI of the contract already living at that address.
         AggregatorV3Interface priceFeed = AggregatorV3Interface(s_collateralTokenToPriceFeedAddress[token]);
 
-        // Step 2: fetch the latest round data and keep only `answer` as `price`.
-        // The empty slots (commas) discard roundId, startedAt, updatedAt, answeredInRound.
+        // Step 2: fetch the latest round data through OracleLib, which reverts on
+        // stale/incomplete/future-dated rounds (see src/libraries/OracleLib.sol).
         // `price` is an int256 scaled by the FEED's decimals (stored in s_priceFeedDecimals,
         // read in the constructor) — with a common 8-decimal feed, $2,543.21 arrives as
         // 254_321_000_000 (2543.21000000).
-        (, int256 price,,,) = priceFeed.latestRoundData();
+        (, int256 price,,,) = priceFeed.staleCheckLatestRoundData();
 
         // Step 3: a zero or negative answer can never be a valid USD price, so reject it
         // before casting to uint256 (which would turn -1 into a gigantic number). After this
@@ -405,7 +535,7 @@ contract DSCEngine is ReentrancyGuard {
     ///////////////////////////////////////////////////
 
     function _revertIfHealthFactorIsBelowThreshold(address user) internal view {
-        // 1. check health factor of user based on threshhol
+        // Revert if the user's health factor is below the minimum threshold.
         uint256 userHealthFactor = _healthFactor(user);
         if (userHealthFactor < MIN_HEALTH_FACTOR) {
             revert DSCEngine__HealthFactorBelowThreshold(userHealthFactor);
@@ -475,9 +605,7 @@ contract DSCEngine is ReentrancyGuard {
         return Math.mulDiv(collateralAdjustedForThreshold, PRECISION, totalDscMinted);
     }
 
-    /*
-    *
-    */
+    // Returns (totalDscMinted, totalCollateralValueInUsd) for `user`.
     function _getAccountInformation(address user)
         private
         view
@@ -485,6 +613,51 @@ contract DSCEngine is ReentrancyGuard {
     {
         totalDscMinted = s_userDscMinted[user];
         collateralValueInUsd = getAccountCollateralValueInUsd(user);
+    }
+
+    /**
+     * @notice Shared internal redemption logic: deducts `amountCollateral` from `from`'s
+     *         deposited balance and transfers the tokens to `to`.
+     * @dev Deliberately has NO health-factor check and emits NO event — callers decide both:
+     *      - `redeemCollateral` emits `CollateralRedeemed` and checks the caller's health factor
+     *        afterwards, and
+     *      - `liquidate` emits `CollateralLiquidated` and checks separately that the user's
+     *        health factor strictly improved (it need not reach >= 1: a partial liquidation
+     *        may legitimately leave the position unhealthy).
+     * @param tokenCollateralAddress The collateral token being redeemed.
+     * @param amountCollateral The amount of collateral to redeem.
+     * @param from Whose deposited balance is reduced.
+     * @param to Who receives the collateral tokens.
+     */
+    function _redeemCollateral(address tokenCollateralAddress, uint256 amountCollateral, address from, address to)
+        private
+    {
+        // CHECK + EFFECT: the source account must have enough deposited balance,
+        // and is debited before the tokens move.
+        uint256 currentCollateralBalance = s_userCollateralByToken[from][tokenCollateralAddress];
+        if (currentCollateralBalance < amountCollateral) revert DSCEngine__InsufficientCollateralBalance();
+        s_userCollateralByToken[from][tokenCollateralAddress] = currentCollateralBalance - amountCollateral;
+
+        // INTERACTION: actually transfer the collateral to the recipient.
+        bool success = IERC20(tokenCollateralAddress).transfer(to, amountCollateral);
+        if (!success) revert DSCEngine__TransferFailed();
+    }
+
+    /**
+     * @notice Shared internal burn logic: reduces `onBehalfOf`'s recorded DSC debt by
+     *         `amountDscToBurn`, pulls that many DSC from `dscFrom`, and burns them.
+     * @dev Deliberately has NO health-factor check — callers decide policy:
+     *      - `burnDsc` passes itself for both accounts (burning only improves health), and
+     *      - `liquidate` passes the underwater user as `onBehalfOf` and the liquidator as `dscFrom`.
+     */
+    function _burnDsc(uint256 amountDscToBurn, address onBehalfOf, address dscFrom) private {
+        uint256 currentDscBalance = s_userDscMinted[onBehalfOf];
+        if (currentDscBalance < amountDscToBurn) revert DSCEngine__InsufficientDscBalance();
+        s_userDscMinted[onBehalfOf] = currentDscBalance - amountDscToBurn;
+
+        bool success = i_dscToken.transferFrom(dscFrom, address(this), amountDscToBurn); // first take dsc from user to contract's balance
+        if (!success) revert DSCEngine__TransferFailed();
+        i_dscToken.burn(amountDscToBurn); // then burn it, basically send it to the zero address
     }
 
     ///////////////////////////////////////////////////
@@ -504,15 +677,117 @@ contract DSCEngine is ReentrancyGuard {
         return _healthFactor(user);
     }
 
+    /**
+     * @notice Converts a USD amount into the equivalent amount of a collateral token.
+     * @dev Inverse of `getRealTimeUsdValueOfCollateral`, with dynamic decimal scaling.
+     *      The scaling factor depends on the sum of the token decimals and the feed decimals
+     *      compared with the USD decimals. Arithmetic uses `Math.mulDiv` for overflow safety.
+     *      Worked example (WETH, price $2,000, USD amount $100):
+     *        token decimals 18 + feed decimals 8 = 26, which is >= 18.
+     *        Scale the USD amount up by 10^(26 - 18), then divide by the price.
+     *        Result is 0.05 ETH, and 0.05 ETH times $2,000 is back to $100.
+     *      Worked example (WBTC, price $60,000, USD amount $60,000):
+     *        token decimals 8 + feed decimals 8 = 16, which is below 18.
+     *        Scale the price up by 10^(18 - 16), then divide the USD amount by it.
+     *        Result is 1 BTC (100,000,000 satoshi).
+     * @param token The collateral token (must be an allowed token).
+     * @param scaledUsdAmount The USD amount scaled by 1e18.
+     * @return tokenAmount Equivalent amount of `token` in its smallest unit.
+     */
+    function getTokenAmountFromUsd(address token, uint256 scaledUsdAmount)
+        public
+        view
+        isAllowedCollateralToken(token)
+        returns (uint256)
+    {
+        // Step 1: fetch the feed price (USD per whole token, scaled by the feed's decimals).
+        AggregatorV3Interface priceFeed = AggregatorV3Interface(s_collateralTokenToPriceFeedAddress[token]);
+        // Reject stale/incomplete rounds via OracleLib (same guard as the USD-value fn).
+        (, int256 price,,,) = priceFeed.staleCheckLatestRoundData();
+
+        // Step 2: reject zero/negative prices before casting (same guard as the USD-value fn).
+        if (price <= 0) {
+            revert DSCEngine__PriceFeedNegative();
+        }
+
+        uint256 priceInUsd = uint256(price);
+
+        // Step 3: decimal-aware inverse conversion using the constructor-stored decimals.
+        // The result is the USD amount scaled by the combined-decimals difference, divided by price.
+        uint256 tokenDecimals = s_tokenDecimals[token];
+        uint256 feedDecimals = s_priceFeedDecimals[token];
+        uint256 combinedDecimals = tokenDecimals + feedDecimals;
+
+        if (combinedDecimals >= USD_DECIMALS) {
+            // Inputs jointly over-scaled vs the 18-decimal USD amount: scale up, then divide by price.
+            // E.g. WETH: $100 worth at $2,000/ETH gives 0.05 ETH.
+            uint256 scalingFactor = 10 ** (combinedDecimals - USD_DECIMALS);
+            return Math.mulDiv(scaledUsdAmount, scalingFactor, priceInUsd);
+        }
+
+        // Inputs jointly under-scaled: divide by price scaled up by the difference.
+        // E.g. WBTC: $60,000 at $60,000/BTC gives 1 BTC.
+        uint256 scalingFactor = 10 ** (USD_DECIMALS - combinedDecimals);
+        return Math.mulDiv(scaledUsdAmount, 1, Math.mulDiv(priceInUsd, scalingFactor, 1));
+    }
+
+    ///////////////////////////////////////////////////
+    // Getter Functions (for tests, frontends, and integrations)
+    ///////////////////////////////////////////////////
+
+    function getCollateralTokens() public view returns (address[] memory) {
+        return s_collateralTokens;
+    }
+
+    function getCollateralToken(uint256 index) public view returns (address) {
+        return s_collateralTokens[index];
+    }
+
+    function getPriceFeed(address token) public view returns (address) {
+        return s_collateralTokenToPriceFeedAddress[token];
+    }
+
+    function getTokenDecimals(address token) public view returns (uint256) {
+        return s_tokenDecimals[token];
+    }
+
+    function getPriceFeedDecimals(address token) public view returns (uint256) {
+        return s_priceFeedDecimals[token];
+    }
+
+    function getUserCollateralBalance(address user, address token) public view returns (uint256) {
+        return s_userCollateralByToken[user][token];
+    }
+
+    function getUserDscMinted(address user) public view returns (uint256) {
+        return s_userDscMinted[user];
+    }
+
+    function getAccountInformation(address user)
+        public
+        view
+        returns (uint256 totalDscMinted, uint256 collateralValueInUsd)
+    {
+        return _getAccountInformation(user);
+    }
+
+    function getDscToken() public view returns (address) {
+        return address(i_dscToken);
+    }
+
     function getAccountCollateralValueInUsd(address user) public view returns (uint256 totalCollateralValueInUsd) {
-        // 1. loop through each collateral token,
-        // get the amount , like 10 eth , 20btc
-        // get the total actual value deposited in USD via chainlink Price feeds
+        // Sum the USD value of every collateral token the user has deposited.
         for (uint256 i = 0; i < s_collateralTokens.length; i++) {
             address token = s_collateralTokens[i];
             uint256 amount = s_userCollateralByToken[user][token];
+            if (amount == 0) continue; // no balance → no feed call: a broken/stale feed for a token
+            // this user doesn't hold must not freeze their whole account
             totalCollateralValueInUsd += getRealTimeUsdValueOfCollateral(token, amount);
         }
         return totalCollateralValueInUsd;
+    }
+
+    function getCollateralTokenPriceFeedAddress(address token) public view returns (address) {
+        return s_collateralTokenToPriceFeedAddress[token];
     }
 }
